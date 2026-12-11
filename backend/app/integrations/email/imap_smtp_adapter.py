@@ -5,6 +5,7 @@ import imaplib
 import logging
 import select
 import smtplib
+import socket
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
@@ -19,6 +20,54 @@ from app.integrations.email.base import (
 from app.integrations.email.parser import parse_raw_email
 
 logger = logging.getLogger("maildesk.email.adapter")
+
+
+def _create_ipv4_socket(host: str, port: int, timeout: int) -> socket.socket:
+    """Connect preferring IPv4 (AF_INET) so Docker/Render containers without IPv6 routing never fail with Errno 101."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            af, socktype, proto, _, sa = infos[0]
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(timeout)
+            sock.connect(sa)
+            return sock
+    except OSError:
+        pass
+    return socket.create_connection((host, port), timeout)
+
+
+class _IPv4IMAP4(imaplib.IMAP4):
+    def _create_socket(self, timeout):
+        return _create_ipv4_socket(self.host, self.port, timeout or 12)
+
+
+class _IPv4IMAP4_SSL(imaplib.IMAP4_SSL):
+    def _create_socket(self, timeout):
+        sock = _create_ipv4_socket(self.host, self.port, timeout or 12)
+        return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _IPv4SMTP(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        return _create_ipv4_socket(host, port, timeout or 12)
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        sock = _create_ipv4_socket(host, port, timeout or 12)
+        return self.context.wrap_socket(sock, server_hostname=host)
+
+
+def _normalize_password(provider: str, password: Optional[str]) -> Optional[str]:
+    if not password:
+        return password
+    stripped = password.strip()
+    if provider == "gmail":
+        no_spaces = stripped.replace(" ", "")
+        if len(no_spaces) == 16 and no_spaces.isalnum():
+            return no_spaces
+    return stripped
 
 
 class StandardImapSmtpAdapter(EmailProviderAdapter):
@@ -43,20 +92,20 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
         timeout: int = 12,
     ) -> None:
         self.provider = provider
-        self.imap_host = imap_host
+        self.imap_host = imap_host.strip()
         self.imap_port = imap_port
         self.imap_security = imap_security
-        self.imap_username = imap_username
-        self.imap_password = imap_password
-        self.imap_folder = imap_folder or "INBOX"
+        self.imap_username = imap_username.strip()
+        self.imap_password = _normalize_password(provider, imap_password)
+        self.imap_folder = (imap_folder or "INBOX").strip()
 
-        self.smtp_host = smtp_host
+        self.smtp_host = smtp_host.strip()
         self.smtp_port = smtp_port
         self.smtp_security = smtp_security
         self.smtp_auth_method = smtp_auth_method
-        self.smtp_username = smtp_username
-        self.smtp_password = smtp_password
-        self.oauth_access_token = oauth_access_token
+        self.smtp_username = smtp_username.strip()
+        self.smtp_password = _normalize_password(provider, smtp_password)
+        self.oauth_access_token = oauth_access_token.strip() if oauth_access_token else None
         self.timeout = timeout
 
     def _xoauth2_string(self, username: str, token: str) -> str:
@@ -66,9 +115,9 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
     def _connect_imap(self) -> imaplib.IMAP4:
         ctx = ssl.create_default_context()
         if self.imap_security == "ssl_tls":
-            client = imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=ctx, timeout=self.timeout)
+            client = _IPv4IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=ctx, timeout=self.timeout)
         else:
-            client = imaplib.IMAP4(self.imap_host, self.imap_port, timeout=self.timeout)
+            client = _IPv4IMAP4(self.imap_host, self.imap_port, timeout=self.timeout)
             if self.imap_security == "starttls":
                 client.starttls(ssl_context=ctx)
 
@@ -84,9 +133,9 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
     def _connect_smtp(self) -> smtplib.SMTP:
         ctx = ssl.create_default_context()
         if self.smtp_security == "ssl_tls":
-            server = smtplib.SMTP_SSL(self.smtp_host, self.smtp_port, context=ctx, timeout=self.timeout)
+            server = _IPv4SMTP_SSL(self.smtp_host, self.smtp_port, context=ctx, timeout=self.timeout)
         else:
-            server = smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=self.timeout)
+            server = _IPv4SMTP(self.smtp_host, self.smtp_port, timeout=self.timeout)
             server.ehlo()
             if self.smtp_security == "starttls":
                 server.starttls(context=ctx)
@@ -142,7 +191,14 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
                 except Exception:
                     pass
         except Exception as exc:
-            imap_message = f"IMAP connection failed: {exc}"
+            err_s = str(exc)
+            if "AUTHENTICATIONFAILED" in err_s.upper() and self.provider == "gmail":
+                imap_message = (
+                    f"IMAP connection failed: {err_s} "
+                    "(Gmail requires a 16-character Google App Password, not your regular Gmail password)"
+                )
+            else:
+                imap_message = f"IMAP connection failed: {err_s}"
 
         try:
             smtp = self._connect_smtp()
@@ -156,7 +212,16 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
                 except Exception:
                     pass
         except Exception as exc:
-            smtp_message = f"SMTP connection failed: {exc}"
+            err_s = str(exc)
+            if "101" in err_s or "Network is unreachable" in err_s or "timed out" in err_s.lower():
+                smtp_message = (
+                    f"SMTP connection failed: {err_s} "
+                    "(Your hosting provider may block outbound SMTP ports 465/587 on free tiers, e.g. Render Free blocks outbound SMTP)"
+                )
+            elif "535" in err_s and self.provider == "gmail":
+                smtp_message = f"SMTP connection failed: {err_s} (Use a 16-character Google App Password)"
+            else:
+                smtp_message = f"SMTP connection failed: {err_s}"
 
         return ConnectionTestResult(
             imap_ok=imap_ok,
