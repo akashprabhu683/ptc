@@ -1,0 +1,280 @@
+"""Email account integration endpoints (IMAP/SMTP/OAuth2 connection, testing, and manual sync)."""
+
+import uuid
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import AuthContext, require_admin, require_manager_or_admin
+from app.core.rate_limit import limiter
+from app.core.security import encrypt_secret
+from app.integrations.email.base import PROVIDER_DEFAULTS
+from app.integrations.email.factory import build_adapter_from_params
+from app.models import ActivityLog, EmailAccount
+from app.schemas.email_account import (
+    EmailAccountConnectRequest,
+    EmailAccountResponse,
+    EmailAccountTestRequest,
+    EmailAccountTestResponse,
+)
+from app.workers.tasks import run_account_sync
+
+router = APIRouter(prefix="/email-accounts", tags=["Email Integration"])
+
+
+def _serialize_account(acc: EmailAccount) -> EmailAccountResponse:
+    return EmailAccountResponse(
+        id=acc.id,
+        company_id=acc.company_id,
+        account_name=acc.account_name,
+        provider=acc.provider,
+        email_address=acc.email_address,
+        sender_name=acc.sender_name,
+        sender_email=acc.sender_email,
+        imap_host=acc.imap_host,
+        imap_port=acc.imap_port,
+        imap_security=acc.imap_security,
+        imap_username=acc.imap_username,
+        imap_folder=acc.imap_folder,
+        imap_idle_supported=acc.imap_idle_supported,
+        smtp_host=acc.smtp_host,
+        smtp_port=acc.smtp_port,
+        smtp_security=acc.smtp_security,
+        smtp_auth_method=acc.smtp_auth_method,
+        smtp_username=acc.smtp_username,
+        has_credentials=bool(acc.imap_password_encrypted or acc.oauth_tokens_encrypted),
+        polling_interval_seconds=acc.polling_interval_seconds,
+        last_uid_synced=acc.last_uid_synced,
+        last_synced_at=acc.last_synced_at,
+        connection_status=acc.connection_status,
+        last_error=acc.last_error,
+        is_active=acc.is_active,
+        created_at=acc.created_at,
+    )
+
+
+@router.get("/providers")
+def get_provider_defaults(ctx: AuthContext = Depends(require_manager_or_admin)):
+    return PROVIDER_DEFAULTS
+
+
+@router.get("", response_model=List[EmailAccountResponse])
+def list_email_accounts(
+    ctx: AuthContext = Depends(require_manager_or_admin),
+    db: Session = Depends(get_db),
+):
+    accounts = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.company_id == ctx.company_id)
+        .order_by(EmailAccount.created_at.desc())
+        .all()
+    )
+    return [_serialize_account(a) for a in accounts]
+
+
+@router.post("/test", response_model=EmailAccountTestResponse)
+@limiter.limit("10/minute")
+def test_email_account(
+    request: Request,
+    payload: EmailAccountTestRequest,
+    ctx: AuthContext = Depends(require_admin),
+):
+    adapter = build_adapter_from_params(
+        provider=payload.provider,
+        imap_host=payload.imap_host,
+        imap_port=payload.imap_port,
+        imap_security=payload.imap_security,
+        imap_username=payload.imap_username,
+        imap_password=payload.imap_password,
+        imap_folder=payload.imap_folder,
+        smtp_host=payload.smtp_host,
+        smtp_port=payload.smtp_port,
+        smtp_security=payload.smtp_security,
+        smtp_auth_method=payload.smtp_auth_method,
+        smtp_username=payload.smtp_username,
+        smtp_password=payload.smtp_password,
+        oauth_access_token=payload.oauth_access_token,
+    )
+    res = adapter.test_connection()
+    return EmailAccountTestResponse(
+        imap_ok=res.imap_ok,
+        smtp_ok=res.smtp_ok,
+        imap_message=res.imap_message,
+        smtp_message=res.smtp_message,
+        imap_idle_supported=res.imap_idle_supported,
+        mailbox_messages_count=res.mailbox_messages_count,
+    )
+
+
+@router.post("/connect", response_model=EmailAccountResponse, status_code=status.HTTP_201_CREATED)
+def connect_email_account(
+    payload: EmailAccountConnectRequest,
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    email_addr = payload.email_address.strip().lower()
+    existing = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.company_id == ctx.company_id, EmailAccount.email_address == email_addr)
+        .first()
+    )
+
+    connection_status = "pending"
+    last_error = None
+    idle_supported = True
+    initial_uid = 0
+
+    if payload.test_before_save:
+        adapter = build_adapter_from_params(
+            provider=payload.provider,
+            imap_host=payload.imap_host.strip(),
+            imap_port=payload.imap_port,
+            imap_security=payload.imap_security,
+            imap_username=payload.imap_username.strip(),
+            imap_password=payload.imap_password,
+            imap_folder=payload.imap_folder.strip(),
+            smtp_host=payload.smtp_host.strip(),
+            smtp_port=payload.smtp_port,
+            smtp_security=payload.smtp_security,
+            smtp_auth_method=payload.smtp_auth_method,
+            smtp_username=payload.smtp_username.strip(),
+            smtp_password=payload.smtp_password,
+            oauth_access_token=payload.oauth_access_token,
+        )
+        res = adapter.test_connection()
+        idle_supported = res.imap_idle_supported
+        initial_uid = res.latest_uid
+        if not (res.imap_ok and res.smtp_ok):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Connection test failed. {res.imap_message} | {res.smtp_message}",
+            )
+        connection_status = "connected"
+
+    if existing:
+        acc = existing
+        acc.account_name = payload.account_name
+        acc.provider = payload.provider
+        acc.sender_name = payload.sender_name
+        acc.sender_email = payload.sender_email.strip().lower()
+        acc.imap_host = payload.imap_host
+        acc.imap_port = payload.imap_port
+        acc.imap_security = payload.imap_security
+        acc.imap_username = payload.imap_username
+        acc.imap_folder = payload.imap_folder
+        acc.imap_idle_supported = idle_supported
+        acc.smtp_host = payload.smtp_host
+        acc.smtp_port = payload.smtp_port
+        acc.smtp_security = payload.smtp_security
+        acc.smtp_auth_method = payload.smtp_auth_method
+        acc.smtp_username = payload.smtp_username
+        acc.polling_interval_seconds = payload.polling_interval_seconds
+        acc.is_active = True
+        acc.connection_status = connection_status
+        acc.last_error = last_error
+        if payload.imap_password:
+            acc.imap_password_encrypted = encrypt_secret(payload.imap_password)
+        if payload.smtp_password:
+            acc.smtp_password_encrypted = encrypt_secret(payload.smtp_password)
+        if payload.oauth_access_token:
+            acc.oauth_tokens_encrypted = encrypt_secret(payload.oauth_access_token)
+    else:
+        acc = EmailAccount(
+            company_id=ctx.company_id,
+            account_name=payload.account_name,
+            provider=payload.provider,
+            email_address=email_addr,
+            sender_name=payload.sender_name,
+            sender_email=payload.sender_email.strip().lower(),
+            imap_host=payload.imap_host,
+            imap_port=payload.imap_port,
+            imap_security=payload.imap_security,
+            imap_username=payload.imap_username,
+            imap_password_encrypted=encrypt_secret(payload.imap_password),
+            imap_folder=payload.imap_folder,
+            imap_idle_supported=idle_supported,
+            smtp_host=payload.smtp_host,
+            smtp_port=payload.smtp_port,
+            smtp_security=payload.smtp_security,
+            smtp_auth_method=payload.smtp_auth_method,
+            smtp_username=payload.smtp_username,
+            smtp_password_encrypted=encrypt_secret(payload.smtp_password),
+            oauth_tokens_encrypted=encrypt_secret(payload.oauth_access_token),
+            polling_interval_seconds=payload.polling_interval_seconds,
+            last_uid_synced=initial_uid,
+            connection_status=connection_status,
+            is_active=True,
+        )
+        db.add(acc)
+
+    db.add(
+        ActivityLog(
+            company_id=ctx.company_id,
+            actor_employee_id=ctx.employee_id,
+            event_type="email_account_connected",
+            level="info",
+            message=f"Connected mailbox {email_addr} ({payload.provider})",
+        )
+    )
+    db.commit()
+    db.refresh(acc)
+    return _serialize_account(acc)
+
+
+@router.post("/{account_id}/sync")
+def sync_email_account_now(
+    account_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_manager_or_admin),
+    db: Session = Depends(get_db),
+):
+    acc = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.id == account_id, EmailAccount.company_id == ctx.company_id)
+        .first()
+    )
+    if not acc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Email account not found")
+    try:
+        stats = run_account_sync(db, acc)
+        return {"status": "ok", **stats}
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"IMAP sync error: {exc}")
+
+
+@router.post("/{account_id}/disconnect")
+def disconnect_email_account(
+    account_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    acc = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.id == account_id, EmailAccount.company_id == ctx.company_id)
+        .first()
+    )
+    if not acc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Email account not found")
+    acc.is_active = False
+    acc.connection_status = "disconnected"
+    db.commit()
+    return {"message": "Email account disconnected"}
+
+
+@router.delete("/{account_id}")
+def delete_email_account(
+    account_id: uuid.UUID,
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    acc = (
+        db.query(EmailAccount)
+        .filter(EmailAccount.id == account_id, EmailAccount.company_id == ctx.company_id)
+        .first()
+    )
+    if not acc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Email account not found")
+    db.delete(acc)
+    db.commit()
+    return {"message": "Email account deleted"}

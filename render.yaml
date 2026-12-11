@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: industrial-ai-maildesk-api
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health/live
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: CELERY_ALWAYS_EAGER
+        value: "false"
+
+  - type: worker
+    name: industrial-ai-maildesk-imap-monitor
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.workers.imap_monitor
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: EMAIL_POLL_INTERVAL_SECONDS
+        value: "10"
+
+  - type: worker
+    name: industrial-ai-maildesk-celery
+    env: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A app.workers.celery_app worker -B --loglevel=info
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: CELERY_ALWAYS_EAGER
+        value: "false"
