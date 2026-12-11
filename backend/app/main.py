@@ -1,6 +1,7 @@
 """FastAPI application entrypoint for Industrial AI MailDesk."""
 
 from contextlib import asynccontextmanager
+import threading
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,7 +44,25 @@ async def lifespan(_app: FastAPI):
                 conn.exec_driver_sql("ALTER TABLE product_catalog ADD COLUMN stock_quantity INTEGER")
             if "lead_time" not in cols:
                 conn.exec_driver_sql("ALTER TABLE product_catalog ADD COLUMN lead_time VARCHAR(128)")
+
+    monitor_thread = None
+    if settings.ENABLE_IN_PROCESS_IMAP_MONITOR:
+        from app.workers.imap_monitor import run_monitor_loop, stop_monitor_loop
+
+        monitor_thread = threading.Thread(
+            target=run_monitor_loop,
+            kwargs={"register_signals": False},
+            daemon=True,
+            name="in-process-imap-monitor",
+        )
+        monitor_thread.start()
+
     yield
+
+    if monitor_thread is not None:
+        from app.workers.imap_monitor import stop_monitor_loop
+
+        stop_monitor_loop()
 
 
 app = FastAPI(

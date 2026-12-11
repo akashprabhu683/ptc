@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     CELERY_ALWAYS_EAGER: bool = True
 
     EMAIL_POLL_INTERVAL_SECONDS: int = 60
+    ENABLE_IN_PROCESS_IMAP_MONITOR: bool = False
     MAX_ATTACHMENT_SIZE_BYTES: int = 26214400  # 25 MB
 
     @property

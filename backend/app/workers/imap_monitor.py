@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import signal
+import threading
 import time
 
 from app.core.config import settings
@@ -41,10 +42,18 @@ def _sync_single_account(account_id) -> None:
         db.close()
 
 
-def run_monitor_loop() -> None:
+def stop_monitor_loop() -> None:
+    global _RUNNING
+    _RUNNING = False
+
+
+def run_monitor_loop(register_signals: bool = True) -> None:
+    global _RUNNING
+    _RUNNING = True
     configure_logging()
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
+    if register_signals and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_stop)
+        signal.signal(signal.SIGTERM, _handle_stop)
 
     poll_interval = max(3, min(settings.EMAIL_POLL_INTERVAL_SECONDS, 60))
     logger.info("Starting multi-tenant parallel IMAP IDLE/polling service (poll_fallback=%ss)", poll_interval)
