@@ -17,6 +17,11 @@ from app.integrations.email.base import (
     ParsedEmail,
     SMTPOutgoingMessage,
 )
+from app.integrations.email.http_relay import (
+    has_http_relay_configured,
+    send_via_http_relay,
+    test_http_relay,
+)
 from app.integrations.email.parser import parse_raw_email
 
 logger = logging.getLogger("maildesk.email.adapter")
@@ -214,10 +219,16 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
         except Exception as exc:
             err_s = str(exc)
             if "101" in err_s or "Network is unreachable" in err_s or "timed out" in err_s.lower():
-                smtp_message = (
-                    f"SMTP connection failed: {err_s} "
-                    "(Your hosting provider may block outbound SMTP ports 465/587 on free tiers, e.g. Render Free blocks outbound SMTP)"
-                )
+                if has_http_relay_configured():
+                    relay_ok, relay_msg = test_http_relay()
+                    smtp_ok = relay_ok
+                    smtp_message = f"Direct SMTP blocked by host ({err_s}); {relay_msg}"
+                else:
+                    smtp_message = (
+                        f"SMTP connection failed: {err_s} "
+                        "(Your hosting provider may block outbound SMTP ports 465/587 on free tiers, e.g. Render Free. "
+                        "Set BREVO_API_KEY or RESEND_API_KEY to send via HTTPS port 443 instead.)"
+                    )
             elif "535" in err_s and self.provider == "gmail":
                 smtp_message = f"SMTP connection failed: {err_s} (Use a 16-character Google App Password)"
             else:
@@ -345,7 +356,14 @@ class StandardImapSmtpAdapter(EmailProviderAdapter):
         if msg.body_html:
             email_msg.add_alternative(msg.body_html, subtype="html")
 
-        smtp = self._connect_smtp()
+        try:
+            smtp = self._connect_smtp()
+        except (OSError, TimeoutError, smtplib.SMTPConnectError) as exc:
+            if has_http_relay_configured():
+                logger.warning("Direct SMTP unreachable (%s); falling back to HTTPS email relay", exc)
+                return send_via_http_relay(msg, generated_message_id)
+            raise
+
         try:
             refused = smtp.send_message(email_msg)
             if refused:

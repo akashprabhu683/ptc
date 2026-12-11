@@ -30,6 +30,7 @@ Required Backend Environment Variables:
 - `OPENROUTER_API_KEY=<platform fallback key, optional if tenants enter their own>`
 - `CORS_ORIGINS=https://your-vercel-app.vercel.app`
 - `REDIS_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`, `CELERY_ALWAYS_EAGER=false` (if using Celery)
+- `BREVO_API_KEY` or `RESEND_API_KEY` (optional HTTPS port 443 email relay fallback if deploying on Render Free where outbound SMTP ports 465/587 are blocked; `HTTP_EMAIL_FROM` optional override)
 
 ## 4. Frontend (Vercel)
 1. Push the repository to GitHub (`.gitignore` excludes `.env`, `frontend/.env`, `.venv/`, `*.db`).

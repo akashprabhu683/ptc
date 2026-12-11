@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     ENABLE_IN_PROCESS_IMAP_MONITOR: bool = False
     MAX_ATTACHMENT_SIZE_BYTES: int = 26214400  # 25 MB
 
+    # Optional HTTPS (port 443) email relay fallback when host blocks outbound SMTP (e.g. Render Free)
+    BREVO_API_KEY: str = ""
+    RESEND_API_KEY: str = ""
+    HTTP_EMAIL_FROM: str = ""
+
     @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip().rstrip("/") for o in self.CORS_ORIGINS.split(",") if o.strip()]
