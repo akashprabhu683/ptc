@@ -1,0 +1,35 @@
+name: Gmail API transport tests
+
+on:
+  pull_request:
+    paths:
+      - "backend/app/integrations/email/**"
+      - "backend/app/api/email_accounts.py"
+      - "tests/backend/test_gmail_api.py"
+      - "tests/backend/test_http_relay.py"
+      - ".github/workflows/gmail-api-tests.yml"
+  push:
+    branches:
+      - main
+      - feat/gmail-api-oauth-render-free
+
+jobs:
+  gmail-api-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Run Gmail transport and HTTPS relay tests
+        env:
+          PYTHONPATH: backend
+          APP_ENV: test
+          DEBUG: "false"
+        run: python -m pytest -q tests/backend/test_gmail_api.py tests/backend/test_http_relay.py
