@@ -112,6 +112,44 @@ export function SettingsPage() {
   const [ackDisplayName, setAckDisplayName] = useState('PTC Trade System');
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const oauthStatus = params.get('gmail_oauth');
+    if (!oauthStatus) return;
+
+    const cleanUrl = () => window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (oauthStatus !== 'complete') {
+      cleanUrl();
+      sessionStorage.removeItem('gmail_oauth_nonce');
+      pushToast('error', 'Google authorization not completed', 'You can retry connecting Gmail sending.');
+      return;
+    }
+
+    const code = params.get('code') || '';
+    const state = params.get('state') || '';
+    const nonce = params.get('nonce') || '';
+    const expectedNonce = sessionStorage.getItem('gmail_oauth_nonce');
+    cleanUrl();
+    if (!code || !state || !nonce || !expectedNonce || nonce !== expectedNonce) {
+      sessionStorage.removeItem('gmail_oauth_nonce');
+      pushToast('error', 'Google authorization rejected', 'The authorization did not originate from this browser session. Start again from Settings.');
+      return;
+    }
+
+    void apiRequest<{ status: string }>('/email-accounts/oauth/google/complete', {
+      method: 'POST',
+      body: JSON.stringify({ code, state, nonce }),
+    }).then(() => {
+      sessionStorage.removeItem('gmail_oauth_nonce');
+      pushToast('success', 'Gmail sending connected');
+      void queryClient.invalidateQueries({ queryKey: ['email-accounts'] });
+    }).catch((error) => {
+      sessionStorage.removeItem('gmail_oauth_nonce');
+      const message = error instanceof Error ? error.message : 'Google authorization could not be completed';
+      pushToast('error', 'Gmail authorization failed', message);
+    });
+  }, [pushToast, queryClient]);
+
+  useEffect(() => {
     if (settings) {
       setCompanyName(settings.name);
       setCompanyWebsite(settings.website || '');
@@ -347,10 +385,16 @@ export function SettingsPage() {
   });
 
   const connectGoogleSending = async (accountId: string) => {
+    const nonce = window.crypto.randomUUID();
+    sessionStorage.setItem('gmail_oauth_nonce', nonce);
     try {
-      const result = await apiRequest<{ authorization_url: string }>(`/email-accounts/${accountId}/oauth/google/start`, { method: 'POST' });
+      const result = await apiRequest<{ authorization_url: string }>(`/email-accounts/${accountId}/oauth/google/start`, {
+        method: 'POST',
+        body: JSON.stringify({ nonce }),
+      });
       window.location.assign(result.authorization_url);
     } catch (error) {
+      sessionStorage.removeItem('gmail_oauth_nonce');
       const message = error instanceof Error ? error.message : 'Could not start Google authorization';
       pushToast('error', 'Google authorization unavailable', message);
     }
