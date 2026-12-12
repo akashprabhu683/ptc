@@ -1,17 +1,23 @@
 """Email account integration endpoints (IMAP/SMTP/OAuth2 connection, testing, and manual sync)."""
 
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+import jwt
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import AuthContext, require_admin, require_manager_or_admin
 from app.core.rate_limit import limiter
 from app.core.security import encrypt_secret
 from app.integrations.email.base import PROVIDER_DEFAULTS
 from app.integrations.email.factory import build_adapter_from_params
+from app.integrations.email.gmail_api import build_gmail_authorization_url, exchange_authorization_code, gmail_oauth_configured, is_gmail_api_connected, store_gmail_tokens
 from app.models import ActivityLog, EmailAccount
 from app.schemas.email_account import (
     EmailAccountConnectRequest,
@@ -45,6 +51,7 @@ def _serialize_account(acc: EmailAccount) -> EmailAccountResponse:
         smtp_auth_method=acc.smtp_auth_method,
         smtp_username=acc.smtp_username,
         has_credentials=bool(acc.imap_password_encrypted or acc.oauth_tokens_encrypted),
+        gmail_send_connected=bool(acc.provider == "gmail" and is_gmail_api_connected(acc.oauth_tokens_encrypted)),
         polling_interval_seconds=acc.polling_interval_seconds,
         last_uid_synced=acc.last_uid_synced,
         last_synced_at=acc.last_synced_at,
@@ -146,12 +153,13 @@ def connect_email_account(
         res = adapter.test_connection()
         idle_supported = res.imap_idle_supported
         initial_uid = res.latest_uid
-        if not (res.imap_ok and res.smtp_ok):
+        smtp_requirement_met = res.smtp_ok or (payload.provider == "gmail" and res.imap_ok and not payload.oauth_access_token)
+        if not (res.imap_ok and smtp_requirement_met):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Connection test failed. {res.imap_message} | {res.smtp_message}",
             )
-        connection_status = "connected"
+        connection_status = "connected" if res.smtp_ok else "receive_only"
 
     if existing:
         acc = existing
@@ -278,3 +286,93 @@ def delete_email_account(
     db.delete(acc)
     db.commit()
     return {"message": "Email account deleted"}
+
+
+@router.post("/{account_id}/oauth/google/start")
+def start_google_oauth(
+    account_id: uuid.UUID,
+    nonce: str = Body(..., embed=True, min_length=32, max_length=128),
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    account = db.query(EmailAccount).filter(
+        EmailAccount.id == account_id, EmailAccount.company_id == ctx.company_id,
+        EmailAccount.provider == "gmail", EmailAccount.is_active.is_(True),
+    ).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="Active Gmail mailbox not found")
+    if not gmail_oauth_configured():
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured on the backend")
+    state = jwt.encode({
+        "purpose": "gmail_send_oauth", "account_id": str(account.id),
+        "company_id": str(ctx.company_id), "nonce": nonce,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return {"authorization_url": build_gmail_authorization_url(state)}
+
+
+@router.get("/oauth/google/callback")
+def google_oauth_callback(code: str = "", state: str = "", error: str = ""):
+    """Return the one-time Google code to the SPA; the SPA verifies its browser nonce before completion."""
+    from urllib.parse import urlencode
+
+    frontend = settings.FRONTEND_URL.rstrip("/") + "/settings"
+    if error:
+        return RedirectResponse(frontend + "#gmail_oauth=denied")
+    try:
+        claims = jwt.decode(state, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        if claims.get("purpose") != "gmail_send_oauth" or not claims.get("nonce") or not code:
+            raise ValueError("Invalid OAuth callback state")
+        fragment = urlencode({
+            "gmail_oauth": "complete",
+            "code": code,
+            "state": state,
+            "nonce": claims["nonce"],
+        })
+        return RedirectResponse(frontend + "#" + fragment)
+    except Exception as exc:
+        import logging
+        logging.getLogger("maildesk.email.oauth").warning("Google OAuth callback rejected: %s", type(exc).__name__)
+        return RedirectResponse(frontend + "#gmail_oauth=failed")
+
+
+@router.post("/oauth/google/complete")
+def complete_google_oauth(
+    payload: dict = Body(...),
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Complete Gmail linking only from the authenticated browser that initiated the flow."""
+    try:
+        state = str(payload.get("state") or "")
+        code = str(payload.get("code") or "")
+        nonce = str(payload.get("nonce") or "")
+        claims = jwt.decode(state, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        if claims.get("purpose") != "gmail_send_oauth" or not nonce or claims.get("nonce") != nonce or not code:
+            raise ValueError("OAuth browser verification failed")
+        account = db.query(EmailAccount).filter(
+            EmailAccount.id == uuid.UUID(claims["account_id"]),
+            EmailAccount.company_id == ctx.company_id,
+            EmailAccount.company_id == uuid.UUID(claims["company_id"]),
+            EmailAccount.provider == "gmail", EmailAccount.is_active.is_(True),
+        ).first()
+        if not account:
+            raise ValueError("Active Gmail mailbox not found for this company")
+        tokens = exchange_authorization_code(code)
+        authorized_email = (tokens.get("email") or "").strip().lower()
+        mailbox_email = account.email_address.strip().lower()
+        sender_email = account.sender_email.strip().lower()
+        if authorized_email != mailbox_email:
+            raise ValueError("Authorized Google account does not match this mailbox")
+        if sender_email != mailbox_email:
+            raise ValueError("Gmail sending requires the sender address to match the authorized mailbox")
+        store_gmail_tokens(account, tokens)
+        account.connection_status = "connected"
+        account.last_error = None
+        db.commit()
+        return {"status": "connected"}
+    except Exception as exc:
+        db.rollback()
+        import logging
+        logging.getLogger("maildesk.email.oauth").warning("Google OAuth completion failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Google authorization could not be completed. Verify the mailbox and try again.")

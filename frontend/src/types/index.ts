@@ -171,6 +171,7 @@ export interface EmailAccount {
   smtp_auth_method: string;
   smtp_username: string;
   has_credentials: boolean;
+  gmail_send_connected: boolean;
   polling_interval_seconds: number;
   last_uid_synced: number;
   last_synced_at?: string | null;

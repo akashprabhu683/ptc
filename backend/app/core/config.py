@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     ENABLE_IN_PROCESS_IMAP_MONITOR: bool = False
     MAX_ATTACHMENT_SIZE_BYTES: int = 26214400  # 25 MB
 
+    GOOGLE_OAUTH_CLIENT_ID: str = ""
+    GOOGLE_OAUTH_CLIENT_SECRET: str = ""
+    GOOGLE_OAUTH_REDIRECT_URI: str = ""
+    FRONTEND_URL: str = "http://localhost:5173"
+
     # Optional HTTPS (port 443) email relay fallback when host blocks outbound SMTP (e.g. Render Free)
     BREVO_API_KEY: str = ""
     RESEND_API_KEY: str = ""
