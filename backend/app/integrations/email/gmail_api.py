@@ -52,13 +52,18 @@ def exchange_authorization_code(code: str) -> dict:
     tokens = response.json()
     if not tokens.get("refresh_token"):
         raise RuntimeError("Google did not return a refresh token. Revoke the previous PTC grant and authorize again.")
+    if not tokens.get("access_token"):
+        raise RuntimeError("Google did not return an access token during authorization.")
     profile = httpx.get(
         "https://www.googleapis.com/oauth2/v2/userinfo",
         headers={"Authorization": f"Bearer {tokens['access_token']}"},
         timeout=15.0,
     )
     profile.raise_for_status()
-    tokens["email"] = (profile.json().get("email") or "").strip().lower()
+    profile_data = profile.json()
+    if not profile_data.get("email_verified"):
+        raise RuntimeError("Google did not confirm that the authorized email address is verified.")
+    tokens["email"] = (profile_data.get("email") or "").strip().lower()
     return tokens
 
 
