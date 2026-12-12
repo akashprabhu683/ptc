@@ -332,8 +332,16 @@ def google_oauth_callback(
         if not account or not code:
             raise ValueError("Mailbox or authorization code is missing")
         tokens = exchange_authorization_code(code)
-        if tokens.get("email") != account.email_address.strip().lower():
+        authorized_email = (tokens.get("email") or "").strip().lower()
+        mailbox_email = account.email_address.strip().lower()
+        sender_email = account.sender_email.strip().lower()
+        if authorized_email != mailbox_email:
             raise ValueError("Authorized Google account does not match this mailbox")
+        if sender_email != mailbox_email:
+            raise ValueError(
+                "Gmail sending currently requires the sender address to match the authorized mailbox. "
+                "Configure a verified Gmail send-as alias support before using a different sender address."
+            )
         store_gmail_tokens(account, tokens)
         account.connection_status = "connected"
         account.last_error = None
