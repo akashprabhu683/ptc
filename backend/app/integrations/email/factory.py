@@ -6,7 +6,7 @@ from app.core.security import decrypt_secret
 from app.integrations.email.base import EmailProviderAdapter
 from app.integrations.email.imap_smtp_adapter import StandardImapSmtpAdapter
 from app.models import EmailAccount
-from app.integrations.email.gmail_api import send_via_gmail_api
+from app.integrations.email.gmail_api import get_stored_gmail_token_data, send_via_gmail_api
 
 
 class GmailApiSendingAdapter:
@@ -29,6 +29,7 @@ def build_adapter_for_account(account: EmailAccount) -> EmailProviderAdapter:
     imap_pw = decrypt_secret(account.imap_password_encrypted)
     smtp_pw = decrypt_secret(account.smtp_password_encrypted)
     oauth_tok = decrypt_secret(account.oauth_tokens_encrypted)
+    gmail_api_tokens = get_stored_gmail_token_data(account.oauth_tokens_encrypted) if account.provider == "gmail" else None
 
     adapter = StandardImapSmtpAdapter(
         provider=account.provider,
@@ -44,9 +45,9 @@ def build_adapter_for_account(account: EmailAccount) -> EmailProviderAdapter:
         smtp_auth_method=account.smtp_auth_method,
         smtp_username=account.smtp_username,
         smtp_password=smtp_pw,
-        oauth_access_token=oauth_tok,
+        oauth_access_token=None if gmail_api_tokens else oauth_tok,
     )
-    if account.provider == "gmail" and oauth_tok and oauth_tok.startswith("{"):
+    if gmail_api_tokens:
         return GmailApiSendingAdapter(adapter, account)
     return adapter
 
