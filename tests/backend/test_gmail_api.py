@@ -63,3 +63,23 @@ def test_gmail_api_send_refreshes_token_and_posts_raw_message(monkeypatch):
     assert "We received your enquiry." in decoded
     assert message_id.startswith("<") and message_id.endswith(">")
     assert "gmail-message-123" in response
+
+
+def test_gmail_api_token_bundle_requires_google_provider_and_refresh_token(monkeypatch):
+    monkeypatch.setattr(
+        gmail_api,
+        "decrypt_secret",
+        lambda _value: json.dumps({"provider": "google", "refresh_token": "refresh-token"}),
+    )
+    assert gmail_api.is_gmail_api_connected("encrypted") is True
+
+
+def test_gmail_api_token_bundle_rejects_other_or_malformed_credentials(monkeypatch):
+    monkeypatch.setattr(
+        gmail_api,
+        "decrypt_secret",
+        lambda _value: json.dumps({"provider": "other", "refresh_token": "refresh-token"}),
+    )
+    assert gmail_api.is_gmail_api_connected("encrypted") is False
+    monkeypatch.setattr(gmail_api, "decrypt_secret", lambda _value: "not-json")
+    assert gmail_api.is_gmail_api_connected("encrypted") is False
