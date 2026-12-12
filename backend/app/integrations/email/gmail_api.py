@@ -62,6 +62,28 @@ def exchange_authorization_code(code: str) -> dict:
     return tokens
 
 
+def get_stored_gmail_token_data(encrypted_value: str | None) -> dict | None:
+    """Return a validated Gmail API token bundle; never treat arbitrary JSON as OAuth credentials."""
+    stored = decrypt_secret(encrypted_value)
+    if not stored:
+        return None
+    try:
+        token_data = json.loads(stored)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(token_data, dict):
+        return None
+    if token_data.get("provider") != "google" or not isinstance(token_data.get("refresh_token"), str):
+        return None
+    if not token_data["refresh_token"].strip():
+        return None
+    return token_data
+
+
+def is_gmail_api_connected(encrypted_value: str | None) -> bool:
+    return get_stored_gmail_token_data(encrypted_value) is not None
+
+
 def store_gmail_tokens(account, tokens: dict) -> None:
     # Keep the refresh token only; short-lived access tokens are refreshed when sending.
     account.oauth_tokens_encrypted = encrypt_secret(json.dumps({
@@ -72,16 +94,10 @@ def store_gmail_tokens(account, tokens: dict) -> None:
 
 
 def send_via_gmail_api(account, message: SMTPOutgoingMessage) -> Tuple[str, str]:
-    stored = decrypt_secret(account.oauth_tokens_encrypted)
-    if not stored:
-        raise RuntimeError("Gmail API is not connected. Connect this mailbox with Google OAuth in Email Integration settings.")
-    try:
-        token_data = json.loads(stored)
-    except (TypeError, ValueError):
-        raise RuntimeError("Stored Gmail OAuth credentials are invalid. Reconnect this mailbox with Google OAuth.")
-    refresh_token = token_data.get("refresh_token")
-    if token_data.get("provider") != "google" or not refresh_token:
+    token_data = get_stored_gmail_token_data(account.oauth_tokens_encrypted)
+    if not token_data:
         raise RuntimeError("Gmail API OAuth is not connected for this mailbox. Connect it with Google OAuth.")
+    refresh_token = token_data["refresh_token"]
 
     token_response = httpx.post(
         "https://oauth2.googleapis.com/token",
