@@ -346,6 +346,16 @@ export function SettingsPage() {
     },
   });
 
+  const connectGoogleSending = async (accountId: string) => {
+    try {
+      const result = await apiRequest<{ authorization_url: string }>(`/email-accounts/${accountId}/oauth/google/start`, { method: 'POST' });
+      window.location.assign(result.authorization_url);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not start Google authorization';
+      pushToast('error', 'Google authorization unavailable', message);
+    }
+  };
+
   const connectMailboxMutation = useMutation({
     mutationFn: () => {
       setConnectError(null);
@@ -711,7 +721,12 @@ export function SettingsPage() {
                       Last synced: {acc.last_synced_at ? new Date(acc.last_synced_at).toLocaleString() : 'Pending'} • UID: {acc.last_uid_synced}
                     </p>
                     {acc.last_error && <p className="text-red-600">{acc.last_error}</p>}
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      {isAdmin && acc.provider === 'gmail' && (
+                        <Button size="sm" variant="outline" disabled={acc.gmail_send_connected} onClick={() => void connectGoogleSending(acc.id)}>
+                          {acc.gmail_send_connected ? 'Gmail sending connected' : 'Connect Gmail sending'}
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="outline"
