@@ -17,7 +17,7 @@ from app.core.rate_limit import limiter
 from app.core.security import encrypt_secret, decrypt_secret
 from app.integrations.email.base import PROVIDER_DEFAULTS
 from app.integrations.email.factory import build_adapter_from_params
-from app.integrations.email.gmail_api import build_gmail_authorization_url, exchange_authorization_code, gmail_oauth_configured, store_gmail_tokens
+from app.integrations.email.gmail_api import build_gmail_authorization_url, exchange_authorization_code, gmail_oauth_configured, is_gmail_api_connected, store_gmail_tokens
 from app.models import ActivityLog, EmailAccount
 from app.schemas.email_account import (
     EmailAccountConnectRequest,
@@ -51,7 +51,7 @@ def _serialize_account(acc: EmailAccount) -> EmailAccountResponse:
         smtp_auth_method=acc.smtp_auth_method,
         smtp_username=acc.smtp_username,
         has_credentials=bool(acc.imap_password_encrypted or acc.oauth_tokens_encrypted),
-        gmail_send_connected=bool(acc.provider == "gmail" and acc.oauth_tokens_encrypted and (decrypt_secret(acc.oauth_tokens_encrypted) or "").startswith("{")),
+        gmail_send_connected=bool(acc.provider == "gmail" and is_gmail_api_connected(acc.oauth_tokens_encrypted)),
         polling_interval_seconds=acc.polling_interval_seconds,
         last_uid_synced=acc.last_uid_synced,
         last_synced_at=acc.last_synced_at,
