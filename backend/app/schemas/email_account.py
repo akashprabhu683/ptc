@@ -63,6 +63,7 @@ class EmailAccountResponse(BaseModel):
     smtp_auth_method: str
     smtp_username: str
     has_credentials: bool
+    gmail_send_connected: bool = False
     polling_interval_seconds: int
     last_uid_synced: int
     last_synced_at: Optional[datetime] = None
