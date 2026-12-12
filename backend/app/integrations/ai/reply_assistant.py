@@ -333,9 +333,10 @@ class ReplyAssistantService:
             '- Output ONLY valid JSON: {"subject": string, "body_text": string, "missing_info_questions": string[]}.'
         )
 
+        signature = company.default_signature or f"Best regards,\n{company.name}"
         user_prompt = (
             f"Tone: {tone}\n"
-            f"Company Signature:\n{company.default_signature or f'Best regards,\\n{company.name}'}\n\n"
+            f"Company Signature:\n{signature}\n\n"
             f"VERIFIED CATALOG DATA & AVAILABILITY:\n{catalog_ctx}\n\n"
             f"VERIFIED PRICING NOTE FROM EMPLOYEE:\n{verified_pricing_note or 'None provided'}\n\n"
             f"EMPLOYEE INSTRUCTIONS:\n{additional_instructions or 'None'}\n\n"
