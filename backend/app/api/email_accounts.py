@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import AuthContext, require_admin, require_manager_or_admin
 from app.core.rate_limit import limiter
-from app.core.security import encrypt_secret, decrypt_secret
+from app.core.security import encrypt_secret
 from app.integrations.email.base import PROVIDER_DEFAULTS
 from app.integrations.email.factory import build_adapter_from_params
 from app.integrations.email.gmail_api import build_gmail_authorization_url, exchange_authorization_code, gmail_oauth_configured, is_gmail_api_connected, store_gmail_tokens
